@@ -1,0 +1,78 @@
+name: Deploy Woody Studio
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "site/**"
+      - ".github/workflows/deploy.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-woody-studio
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Prepare deploy artifact
+        run: |
+          set -euo pipefail
+          test -f site/index.html
+          echo "Artifact ready from site/"
+
+      - name: Deploy atomically to woody-tw-01
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$DEPLOY_HOST" ] || [ -z "$DEPLOY_USER" ] || [ -z "$DEPLOY_SSH_KEY" ]; then
+            echo "Missing required deploy secrets (DEPLOY_HOST, DEPLOY_USER, DEPLOY_SSH_KEY)." >&2
+            exit 1
+          fi
+
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+
+          KEY_FILE="$(mktemp)"
+          trap 'rm -f "$KEY_FILE"' EXIT
+          chmod 600 "$KEY_FILE"
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$KEY_FILE"
+
+          ssh-keyscan -T 10 -H "$DEPLOY_HOST" >> "$HOME/.ssh/known_hosts"
+
+          RELEASE_ID="$(date -u +%Y%m%d%H%M%S)-${GITHUB_SHA::7}"
+          SSH_OPTS=(
+            -i "$KEY_FILE"
+            -o IdentitiesOnly=yes
+            -o StrictHostKeyChecking=yes
+            -o BatchMode=yes
+          )
+
+          # Stream compressed release over SSH (works on ubuntu-minimal without rsync)
+          tar -czf - -C site . | ssh "${SSH_OPTS[@]}" "${DEPLOY_USER}@${DEPLOY_HOST}" "
+            set -euo pipefail
+            RELEASE_DIR='/srv/portfolio/resume/releases/${RELEASE_ID}'
+            mkdir -p \"\$RELEASE_DIR\"
+            tar -xzf - -C \"\$RELEASE_DIR\"
+            ln -sfn 'releases/${RELEASE_ID}' /srv/portfolio/resume/current.next
+            mv -Tf /srv/portfolio/resume/current.next /srv/portfolio/resume/current
+            cd /srv/portfolio/resume/releases
+            ls -1dt */ 2>/dev/null | tail -n +6 | xargs -r rm -rf
+            echo 'Deployed release: ${RELEASE_ID}'
+          "
+
+      - name: Verify live HTTPS endpoint
+        run: |
+          set -euo pipefail
+          curl -fsSI --retry 3 --retry-delay 2 https://woody-studio.com/ | head -n 5
